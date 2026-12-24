@@ -23,7 +23,7 @@ from builder.ai.session import AISession
 from builder.ai.stock_look import unseen_creams
 
 if TYPE_CHECKING:
-	from builder.ai.agent.loop import AgentRunner
+	from builder.ai.agent.registry import ToolContext
 
 ELEMENT_KINDS = frozenset(
 	{
@@ -55,7 +55,7 @@ STOCK_TILES = (
 )
 
 
-def run_present_ui(ctx: "AgentRunner", args: dict) -> str | None:
+def run_present_ui(ctx: "ToolContext", args: dict) -> str | None:
 	text = (args.get("text") or "").strip()
 	ui = sanitize_ui(args.get("ui"))
 	# A choices group with zero usable options renders nothing tappable — the
@@ -253,17 +253,19 @@ present_ui = Tool(
 					"{kind:'swatches', colors:['#hex'], label?} — colour palette row\n"
 					"{kind:'image', src, caption?} — an image (site file or https URL)\n"
 					"{kind:'choices', label?, multi?, options:[{label, description?, colors:['#hex']?, "
-					"image:'https://…'?}]} — tappable option cards; single-select submits immediately, "
-					"multi collects. An option's `colors` renders as a small palette strip. An "
-					"option's `image` is a photo thumbnail URL (use the `thumb` from search_images) — "
-					"for letting the user pick a hero/section photo; the chosen option's image URL "
-					"comes back in their reply\n"
+					"image:'https://…'?}]} — tappable option cards; a lone single-select submits on tap, "
+					"multi shows checkboxes and collects any number. An option's `colors` renders as a "
+					"small palette strip. An option's `image` is a photo thumbnail URL (use the `thumb` "
+					"from search_images) — for letting the user pick a hero/section photo; the chosen "
+					"option's image URL comes back in their reply\n"
 					"{kind:'input', label?, placeholder?} — one-line text field; the placeholder is your "
 					"suggested answer, written as one ('Slow flow for beginners'), never an instruction\n"
-					"{kind:'upload', label?} — image-upload field (logo, their own photo); the "
-					"uploaded file's URL arrives in their reply. Pair with an actions button, and "
-					"usually alongside a choices card of found images as the 'or upload your own' "
-					"escape hatch\n"
+					"{kind:'upload', label?} — upload field for one image or video of their own "
+					"(logo, photo, a background clip), up to 25 MB. Their reply carries its exact file "
+					"URL marked '(uploaded image)' or '(uploaded video)': an image goes in an img, a "
+					"video in a video element (muted autoplay loop playsinline for a background), never "
+					"an img. Pair with an actions button, and usually alongside a choices card of found "
+					"images as the 'or upload your own' escape hatch\n"
 					"{kind:'note', text} — model-only context: persisted as part of your message "
 					"(you'll see it on replay) but NEVER shown to the user. Put detailed working "
 					"notes here (e.g. the brief behind the card) so the visible card "

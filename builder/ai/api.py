@@ -9,17 +9,22 @@ import logging
 
 import frappe
 from frappe import _
+from frappe.utils import sbool
 from frappe.utils.telemetry import capture
 
+from builder.ai import auto_publish
 from builder.ai.agent.loop import run_agent_job
+from builder.ai.agent.page.working_page import WorkingPage
 from builder.ai.agent.page.workspace import PageWorkspace
 from builder.ai.agent.page_changes import page_row
 from builder.ai.attachments import TurnImages
 from builder.ai.discovery import Discovery
+from builder.ai.documents import TurnDocuments
 from builder.ai.llm import Effort, resolve_api_key, settings_api_key
 from builder.ai.models import GatewayListing, ModelRegistry, fetch_credits
 from builder.ai.presets import get_credits_url, get_site_ai_key
-from builder.ai.session import AISession
+from builder.ai.screen import ScreenContext
+from builder.ai.session import AISession, page_home
 from builder.utils import has_page_write
 
 logger = frappe.logger("builder.ai.api")
@@ -30,25 +35,30 @@ logger.setLevel(logging.INFO)
 @has_page_write()
 def run(
 	prompt: str,
-	page_id: str,
+	screen_context: dict,
 	model: str | None = None,
 	session_id: str | None = None,
-	selected_block_ids: list | None = None,
 	images: list | None = None,
-	selected_block_context: list | None = None,
 	display_text: str | None = None,
-	canvas_theme: str | None = None,
 	effort: str | None = None,
+	documents: list | None = None,
+	attached_blocks: list | None = None,
 ):
-	"""Single entry point: run the agent for one user turn of the in-editor chat.
+	"""Single entry point: run the agent for one user turn of a chat. `screen_context` is the user's
+	screen as they sent it (builder.ai.screen.ScreenContext): its home, and what it shows in the keys
+	its screen takes. `attached_blocks` are the blocks of the open page the user attached to this
+	message, which it is about.
 
 	The server edits the page authoritatively from draft_blocks and mirrors the
 	accepted ops to the canvas.
 	"""
-	logger.info(f"run: page_id={page_id}, model={model}, session_id={session_id}")
+	screen = ScreenContext.from_dict(screen_context)
+	logger.info(f"run: home={screen.home}, model={model}, session_id={session_id}")
+	# refuses a home Bob does not have, and keys its screen does not take
+	screen.save()
+	page_id = screen.page_id
 
 	attached = TurnImages.from_request(images)
-	canvas_theme = canvas_theme if canvas_theme in ("light", "dark") else None
 	thinking = Effort(effort)
 
 	# Guard concurrency for an established session first — nothing may persist on the
@@ -57,39 +67,50 @@ def run(
 	if session_id and AISession.is_session_running(session_id):
 		frappe.throw(_("Another AI request is still processing. Please wait."), frappe.TooManyRequestsError)
 
+	resolved_model = ModelRegistry.get_default(model or "openrouter")
+	if not ModelRegistry.is_known_model(resolved_model):
+		frappe.throw(_("Unknown AI model: {0}").format(resolved_model))
+	vision = ModelRegistry.supports_vision(resolved_model)
+	if attached and not vision:
+		frappe.throw(
+			_("{0} can't view images. Pick a vision-capable model or remove the images and video.").format(
+				resolved_model
+			)
+		)
+	# Every model reads a document's text; a scanned PDF's pages join the images, which only a vision
+	# model is sent.
+	docs = TurnDocuments.from_request(documents, vision=vision)
+	attached.images.extend(docs.page_images())
+	# Fails fast on a missing key; the job resolves its own copy so the key never sits in the queue.
+	resolve_api_key(resolved_model)
+
+	# Attached files are one-turn data URIs: saved as site files they gain real URLs
+	# that later turns can replay and a generation brief can carry as REFERENCE IMAGE.
 	attached.save()
+	docs.save()
 
 	if not session_id:
-		session_id = AISession.create({"page": page_id}, model).name
+		session_id = AISession.create(model).name
 
 	if session_id:
-		session = AISession.get(session_id, page_id=page_id)
-		session.move_to(page_id)
-		# each message keeps the page it was sent from, since a chat goes on across pages
-		msg_meta: dict = {"selectedBlockContext": selected_block_context or [], "page": page_row(page_id)}
-		if canvas_theme:
-			msg_meta["canvasTheme"] = canvas_theme
+		session = AISession.get(session_id)
+		# each message keeps where it was sent from, since a chat goes on from anywhere
+		msg_meta: dict = {"screen_context": screen.as_dict()}
+		if page_id:
+			msg_meta["page"] = page_row(page_id)
+		# the chat tells a message by it from one sent while these blocks were in the screen context
+		msg_meta["attached_blocks"] = attached_blocks or []
 		if thinking.level:
 			msg_meta["effort"] = thinking.level
 		if attached:
 			msg_meta["attachedImages"] = attached.metadata()
+		if docs:
+			msg_meta["attachedDocuments"] = docs.metadata()
 		# A card-composed reply (option tap, form submit) shows as this compact line
 		# in the chat; the full labelled text stays the message content for the model.
 		if display_text:
 			msg_meta["displayText"] = display_text.strip()[:300]
 		session.append_message("user", prompt, message_type="chat", task_type="agent", metadata=msg_meta)
-
-	resolved_model = ModelRegistry.get_default(model or "openrouter")
-	if not ModelRegistry.is_known_model(resolved_model):
-		frappe.throw(_("Unknown AI model: {0}").format(resolved_model))
-	if attached and not ModelRegistry.supports_vision(resolved_model):
-		frappe.throw(
-			_("{0} can't view images. Pick a vision-capable model or remove the attachments.").format(
-				resolved_model
-			)
-		)
-	# Fails fast on a missing key; the job resolves its own copy so the key never sits in the queue.
-	resolve_api_key(resolved_model)
 
 	# Background queue (not now=True): a streaming generation can run 30-60s, and
 	# now=True would hold this web worker open for the entire stream — exhausting the
@@ -102,17 +123,22 @@ def run(
 		prompt=prompt,
 		model=resolved_model,
 		user=frappe.session.user,
-		page_id=page_id,
+		screen_context=screen.as_dict(),
+		# only the editor attaches blocks, and only a page's workspace takes them
+		**({"workspace_args": {"attached_blocks": attached_blocks}} if attached_blocks else {}),
 		session_id=session_id,
 		enqueue_after_commit=True,
-		selected_block_ids=selected_block_ids,
 		images=attached.payload(),
-		canvas_theme=canvas_theme,
 		effort=thinking.level,
+		# only when there are any: a worker still on the code before documents takes no such argument
+		**({"documents": docs.payload()} if docs else {}),
 	)
 	capture("builder_ai_used", "builder")
 	frappe.local.response.http_status_code = 202
-	return {"status": "accepted", "session_id": session_id}
+	response = {"status": "accepted", "session_id": session_id}
+	if fonts := docs.fonts():
+		response["fonts"] = fonts
+	return response
 
 
 def ensure_session_owner(session_id: str) -> None:
@@ -181,9 +207,7 @@ def confirm_page_changes(msg, meta: dict, skip: list | None = None) -> dict:
 		frappe.throw(_("Bob is still working. Apply this once the current reply is done."))
 	outcome, pages = apply_page_changes(meta.get("payload") or {}, skip)
 	AISession.answer_card(msg.name, "action_applied", {**meta, "results": pages})
-	# the pages it changed list this chat, so opening one of them carries on here
 	changed = [p["page_id"] for p in pages if p["status"] in ("created", "changed")]
-	AISession(frappe.get_doc(AISession.DOCTYPE, msg.session)).add_pages(*changed)
 	# how the card left each page, so the next turn there tells the user's later edits from these
 	AISession.try_append_message(
 		msg.session,
@@ -192,7 +216,7 @@ def confirm_page_changes(msg, meta: dict, skip: list | None = None) -> dict:
 		message_type="status",
 		metadata={
 			"card": msg.name,
-			"pageMarks": {page_id: PageWorkspace(page_id).saved_mark for page_id in changed},
+			"pageMarks": {page_id: WorkingPage(page_id).saved_mark for page_id in changed},
 		},
 	)
 	created = [p for p in pages if p["status"] == "created"]
@@ -228,21 +252,23 @@ def queue_page_build(session_id: str, builds: list[dict], user: str | None = Non
 		f"proposed:\n{page.get('brief') or '(no brief, use the conversation)'}\n\n"
 		"Finish with a short summary of what you built."
 	)
-	return continue_session(session_id, prompt, page_id=page["page_id"], next_builds=builds[1:], user=user)
+	work = {"page_id": page["page_id"], "next_builds": builds[1:]}
+	return continue_session(session_id, prompt, workspace_args=work, user=user)
 
 
-def continue_session(session_id: str, prompt: str, page_id: str | None = None, **job) -> bool:
-	"""Queue a turn the server starts itself, on the session's model and effort. The
-	chat stays on the session's page; `page_id` is the page that turn works on."""
+def continue_session(session_id: str, prompt: str, workspace_args: dict | None = None, **job) -> bool:
+	"""Queue a turn the server starts itself, on the session's model and effort, on the screen
+	context of the user's latest message. `workspace_args` go to the turn's workspace, such as the page
+	a build turn builds."""
 	try:
-		open_page, model = frappe.db.get_value(AISession.DOCTYPE, session_id, ["page", "selected_model"])
-		if not open_page:
-			return False
+		model = frappe.db.get_value(AISession.DOCTYPE, session_id, "selected_model")
 		resolved_model = ModelRegistry.get_default(model or "openrouter")
 		# A job that can't find its key fails out of sight, so check before queueing it.
 		resolve_api_key(resolved_model)
 		turn = AISession.latest_turn_metadata(session_id)
 		thinking = Effort(turn.get("effort"))
+		if attached := turn.get("attached_blocks"):
+			workspace_args = {"attached_blocks": attached, **(workspace_args or {})}
 		frappe.enqueue(
 			run_agent_job,
 			queue="default",
@@ -250,10 +276,10 @@ def continue_session(session_id: str, prompt: str, page_id: str | None = None, *
 			prompt=prompt,
 			model=resolved_model,
 			user=job.pop("user", None) or frappe.session.user,
-			page_id=page_id or open_page,
-			open_page_id=open_page,
+			# a chat with no message yet resumes on the dashboard
+			screen_context=turn.get("screen_context") or {"home": "dashboard"},
+			workspace_args=workspace_args,
 			session_id=session_id,
-			canvas_theme=turn.get("canvasTheme"),
 			effort=thinking.level,
 			enqueue_after_commit=True,
 			**job,
@@ -303,9 +329,8 @@ def cancel(session_id: str):
 	# (the run crashed, timed out, or never started), tell the panel directly —
 	# otherwise "Cancelling…" spins forever.
 	if not locks.held(locks.session_key(session_id)):
-		channel = frappe.db.get_value("Builder AI Session", session_id, "page") or session_id
 		frappe.publish_realtime(
-			f"{EVENT_PREFIX}_error_{channel}",
+			f"{EVENT_PREFIX}_error",
 			{"session_id": session_id, "message": "That run is no longer active."},
 			user=frappe.session.user,
 		)
@@ -462,7 +487,16 @@ def ai_setup_state():
 		"models": frappe.db.count("Builder AI Model", {"enabled": 1}),
 		"providers": len(providers),
 		"presets": [presets.public_preset(p) for p in presets.PRESETS],
+		"auto_publish": auto_publish.is_on(),
 	}
+
+
+@frappe.whitelist(methods=["POST"])
+@has_page_write()
+def set_auto_publish(on: bool):
+	"""Whether this user's finished Bob edits go live without a Publish click."""
+	auto_publish.set_on(sbool(on))
+	return {"auto_publish": auto_publish.is_on()}
 
 
 @frappe.whitelist()
@@ -563,23 +597,19 @@ def finish_codex_login(redirect_url: str):
 
 @frappe.whitelist()
 @has_page_write()
-def get_ai_session(page_id: str, model: str | None = None, session_id: str | None = None):
-	"""One page can hold several parallel chat sessions. With `session_id` this loads
-	that specific session; without it, the page's most recently used one. Reading
-	never creates a session: a page nobody has chatted on gets a blank one, and
-	`run` creates the session with the chat's first message."""
-	if not page_id or page_id == "new" or not frappe.db.exists("Builder Page", page_id):
-		return blank_session(page_id, model)
-
-	if not (session_id and AISession.can_open(session_id, page_id)):
-		session_id = AISession.last_used(AISession.on_page(page_id))
+def get_ai_session(model: str | None = None, session_id: str | None = None):
+	"""With `session_id` this loads that chat. Without it, the user's most recently used chat:
+	chats are global, and the panel opens the last one wherever the user is. Reading never
+	creates a session: with no chat this gives a blank one, and `run` creates the session with
+	the chat's first message."""
+	if not (session_id and AISession.can_open(session_id)):
+		session_id = AISession.last_used({"session_user": frappe.session.user})
 	if not session_id:
-		return blank_session(page_id, model)
-	session = AISession.get(session_id, page_id=page_id)
+		return blank_session(model)
+	session = AISession.get(session_id)
 	is_running = AISession.is_session_running(session.name)
 	return {
 		"session_id": session.name,
-		"page_id": session.page,
 		"selected_model": session.selected_model,
 		"last_task_type": session.last_task_type,
 		"messages": session.get_messages(),
@@ -589,10 +619,9 @@ def get_ai_session(page_id: str, model: str | None = None, session_id: str | Non
 	}
 
 
-def blank_session(page_id: str, model: str | None) -> dict:
+def blank_session(model: str | None) -> dict:
 	return {
 		"session_id": "",
-		"page_id": page_id,
 		"selected_model": model or "",
 		"last_task_type": None,
 		"messages": [],
@@ -603,13 +632,11 @@ def blank_session(page_id: str, model: str | None) -> dict:
 
 @frappe.whitelist()
 @has_page_write()
-def list_page_ai_sessions(page_id: str, limit: int = 20):
-	"""This page's chat sessions for the current user — powers the session switcher."""
-	if not page_id or page_id == "new":
-		return []
+def list_ai_sessions(limit: int = 20):
+	"""The current user's chats. Powers the session switcher."""
 	rows = frappe.get_all(
 		AISession.DOCTYPE,
-		filters={**AISession.on_page(page_id), "status": "Active"},
+		filters={"session_user": frappe.session.user, "status": "Active"},
 		fields=["name", "title", "last_interaction_on"],
 		order_by="last_interaction_on desc",
 		limit=min(int(limit), 50),
@@ -677,7 +704,8 @@ def test_api_key(provider: str | None = None, api_key: str | None = None):
 			model=call_model,
 			**overrides,
 			messages=[{"role": "user", "content": "Say 'OK' if you can read this"}],
-			max_tokens=10,
+			# the Responses API, which OpenAI's own models go through, refuses fewer than 16
+			max_tokens=16,
 			api_key=typed_key or routed_key,
 			drop_params=True,
 		)

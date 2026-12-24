@@ -6,6 +6,7 @@ from frappe.tests import IntegrationTestCase
 from builder.ai import api
 from builder.ai.agent.loop import run_agent_job
 from builder.ai.models import ModelRegistry
+from builder.ai.session import page_home
 from builder.ai.test_llm import OPENROUTER_MODEL as MODEL
 
 SECRET = "sk-or-secret"
@@ -13,7 +14,7 @@ SECRET = "sk-or-secret"
 
 def chat_session() -> tuple[str, str]:
 	page = frappe.get_doc({"doctype": "Builder Page", "page_title": "Bob job"}).insert().name
-	session = frappe.get_doc({"doctype": "Builder AI Session", "session_user": "Administrator", "page": page})
+	session = frappe.get_doc({"doctype": "Builder AI Session", "session_user": "Administrator"})
 	return page, session.insert().name
 
 
@@ -21,7 +22,7 @@ class TestAgentJobs(IntegrationTestCase):
 	def test_queued_jobs_never_carry_the_api_key(self):
 		page, session = chat_session()
 		for queue in (
-			lambda: api.run("hi", page, model=MODEL["name"]),
+			lambda: api.run("hi", {"home": page_home(page)}, model=MODEL["name"]),
 			lambda: api.resume_after_action(session, "Applied."),
 		):
 			with (
@@ -41,7 +42,7 @@ class TestAgentJobs(IntegrationTestCase):
 			patch("builder.ai.api.resolve_api_key", return_value=SECRET),
 			patch("frappe.enqueue") as enqueue,
 		):
-			api.run("hi", page, model=MODEL["name"], session_id=session, effort="xhigh")
+			api.run("hi", {"home": page_home(page)}, model=MODEL["name"], session_id=session, effort="xhigh")
 			api.resume_after_action(session, "Applied.")
 
 		self.assertEqual(
@@ -56,7 +57,7 @@ class TestAgentJobs(IntegrationTestCase):
 			patch("frappe.enqueue"),
 			patch("builder.ai.api.capture") as capture,
 		):
-			api.run("hi", page, model=MODEL["name"], session_id=session)
+			api.run("hi", {"home": page_home(page)}, model=MODEL["name"], session_id=session)
 			api.resume_after_action(session, "Applied.")
 
 		capture.assert_called_once_with("builder_ai_used", "builder")
@@ -72,24 +73,30 @@ class TestAgentJobs(IntegrationTestCase):
 		enqueue.assert_not_called()
 
 	def test_the_job_resolves_its_own_key(self):
-		for queued in ({}, {"api_key": "sk-stale"}):
-			with (
-				self.subTest(queued=queued),
-				patch("builder.ai.llm.resolve_api_key", return_value=SECRET),
-				patch("builder.ai.agent.loop.AgentRunner") as runner,
-			):
-				run_agent_job("hi", MODEL["name"], **queued)
+		with (
+			patch("builder.ai.llm.resolve_api_key", return_value=SECRET),
+			patch("builder.ai.agent.loop.PageWorkspace"),
+			patch("builder.ai.agent.loop.AgentRunner") as runner,
+		):
+			run_agent_job("hi", MODEL["name"], screen_context={"home": "page:home"})
 
-				runner.assert_called_once_with("hi", MODEL["name"], SECRET, workspace=None)
+		self.assertEqual(runner.call_args.args, ("hi", MODEL["name"], SECRET))
 
-	def test_the_job_builds_the_page_workspace(self):
+	def test_the_job_builds_the_page_workspace_at_the_home(self):
 		build = {"page_id": "new-page", "title": "Jobs"}
 		with (
 			patch("builder.ai.llm.resolve_api_key", return_value=SECRET),
-			patch("builder.ai.agent.loop.PageWorkspace") as workspace,
+			patch("builder.ai.agent.loop.PageWorkspace") as build_workspace,
 			patch("builder.ai.agent.loop.AgentRunner") as runner,
 		):
-			run_agent_job("hi", MODEL["name"], page_id="new-page", open_page_id="home", next_builds=[build])
+			run_agent_job(
+				"hi",
+				MODEL["name"],
+				screen_context={"home": "page:home", "tab": 1},
+				workspace_args={"page_id": "new-page", "next_builds": [build]},
+			)
 
-		workspace.assert_called_once_with("new-page", "home", [build])
-		runner.assert_called_once_with("hi", MODEL["name"], SECRET, workspace=workspace.return_value)
+		screen = build_workspace.call_args.args[0]
+		self.assertEqual((screen.home, screen.values), ("page:home", {"tab": 1}))
+		self.assertEqual(build_workspace.call_args.kwargs, {"page_id": "new-page", "next_builds": [build]})
+		runner.assert_called_once_with("hi", MODEL["name"], SECRET, workspace=build_workspace.return_value)
