@@ -107,6 +107,8 @@ declare module "builder" {
 		icon: string | Component;
 		component: Component;
 		props?: () => Record<string, unknown>;
+		/** What Bob's panel offers to send while the view is open and its chat is empty. It shows the first 3. */
+		suggestions?: { label: string; prompt: string }[];
 	};
 
 	export const leftPanelTabs: Registry<LeftPanelTab>;
@@ -151,6 +153,13 @@ declare module "builder" {
 	 * or at the end of the page, and selects it. Cmd+Z takes it out.
 	 */
 	export function insertBlock(options: Record<string, unknown>): Block | undefined;
+
+	/**
+	 * Share what the view shows with Bob's chat and with agents outside Builder. Call it in the setup of a view
+	 * the plugin registers, or of a child of one. Its keys are the `screen_keys` of the Bob workspace of the
+	 * plugin's app: Builder refuses any other. `home` names one of the plugin's places: "blog" gives "<plugin>:blog". Bob's turns sent from this view run at that home.
+	 */
+	export function sharePluginScreen(screenContext: () => Record<string, unknown>, home?: string): void;
 
 	/** Call from a draggable element's dragstart; the canvas inserts the block where it is dropped. */
 	export function startBlockDrag(event: DragEvent, options: Record<string, unknown>): void;

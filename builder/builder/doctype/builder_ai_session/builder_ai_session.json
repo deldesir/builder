@@ -8,8 +8,6 @@
  "engine": "InnoDB",
  "field_order": [
   "title",
-  "page",
-  "pages",
   "session_user",
   "status",
   "selected_model",
@@ -22,20 +20,6 @@
    "fieldname": "title",
    "fieldtype": "Data",
    "label": "Title"
-  },
-  {
-   "fieldname": "page",
-   "fieldtype": "Link",
-   "in_list_view": 1,
-   "label": "Page",
-   "options": "Builder Page"
-  },
-  {
-   "description": "Other pages this chat was used on or changed, so each of them lists it",
-   "fieldname": "pages",
-   "fieldtype": "Table",
-   "label": "Pages",
-   "options": "Builder AI Session Page"
   },
   {
    "fieldname": "session_user",
@@ -82,7 +66,7 @@
  "hide_toolbar": 1,
  "index_web_pages_for_search": 1,
  "links": [],
- "modified": "2026-11-14 13:40:00.000000",
+ "modified": "2026-12-18 15:55:14.500368",
  "modified_by": "Administrator",
  "module": "Builder",
  "name": "Builder AI Session",

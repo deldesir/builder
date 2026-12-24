@@ -1,6 +1,7 @@
 import base64
 import sys
 from contextlib import ExitStack
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from frappe.tests import IntegrationTestCase, UnitTestCase
@@ -116,11 +117,15 @@ class TestPreviewPageErrors(IntegrationTestCase):
 		page.db_set(
 			"page_data_script", "rows = [1]\ndef count():\n    return len(rows)\ndata.total = count()"
 		)
-		ctx = Mock(page_id=page.name, preview_count=0)
+		ctx = Mock(
+			workspace=SimpleNamespace(
+				page_id=page.name, preview_count=0, get_route_variables=lambda page_id: {}
+			)
+		)
 
 		out = run_preview_page(ctx, {})
 
 		self.assertTrue(out.startswith("FAILED: the page itself fails to render"), out)
 		self.assertIn("NameError", out)
 		self.assertIn("line 3", out)
-		self.assertEqual(ctx.preview_count, 0)
+		self.assertEqual(ctx.workspace.preview_count, 0)

@@ -7,21 +7,24 @@ from frappe.tests import IntegrationTestCase, UnitTestCase
 
 from builder.ai.agent import loop, pending
 from builder.ai.agent.loop import AgentRunner
+from builder.ai.agent.page.workspace import PageWorkspace
 from builder.ai.agent.pending import PendingAction
 from builder.ai.agent.registry import Tool, ToolRegistry
 from builder.ai.agent.tools import forms
 from builder.ai.agent.tools.data import request_create_doctype, request_seed_sample_data
 from builder.ai.agent.tools.python import run_python
-from builder.ai.session import AISession
+from builder.ai.agent.workspace import AgentWorkspace
+from builder.ai.screen import ScreenContext
+from builder.ai.session import AISession, page_home
 
 
 def user_with_role(role: str) -> str:
 	email = f"bob-pending-{frappe.scrub(role).replace('_', '-')}@example.com"
-	if not frappe.db.exists("User", email):
-		frappe.get_doc(
-			{"doctype": "User", "email": email, "first_name": "Bob Test", "roles": [{"role": role}]}
-		).insert(ignore_permissions=True)
-	return email
+	user = {"doctype": "User", "email": email, "first_name": "Bob Test", "roles": [{"role": role}]}
+	return (
+		frappe.db.get_value("User", {"email": email})
+		or frappe.get_doc(user).insert(ignore_permissions=True).name
+	)
 
 
 def form_payload(doctype: str) -> dict:
@@ -52,13 +55,16 @@ class TestRequestConfirmation(IntegrationTestCase):
 			loop_model="openrouter/test-model",
 		)
 
-		pending.request_confirmation(ctx, "create_doctype", "Create it?", {"name": "X", "fields": [1]})
+		pending.request_confirmation(
+			ctx, "create_doctype", "Create X?", {"name": "X", "fields": [1]}, "Create it"
+		)
 
 		message = frappe.get_all(
 			"Builder AI Message", filters={"session": session.name}, fields=["status", "metadata_json"]
 		)[0]
 		meta = json.loads(message.metadata_json)
 		self.assertEqual(message.status, "pending_action")
+		self.assertEqual(meta["confirm"], "Create it")
 		self.assertEqual(meta["steps"][0]["tool"], "generate_page")
 		self.assertEqual(meta["debug"]["trace"][0]["tools"][0]["name"], "generate_page")
 
@@ -81,7 +87,7 @@ class TestApplyPendingAction(IntegrationTestCase):
 				self.assertRaises(frappe.PermissionError),
 			):
 				pending.apply_pending_action(kind, payload)
-		self.assertFalse(frappe.db.exists("User", "bob-seeded@example.com"))
+		self.assertFalse(frappe.db.exists("User", {"email": "bob-seeded@example.com"}))
 		self.assertFalse(frappe.db.exists("DocType", "Bob Forbidden Type"))
 		self.assertFalse(frappe.db.exists("DocType", "Bob Forbidden Submission"))
 
@@ -117,7 +123,8 @@ class TestProposals(IntegrationTestCase):
 				request_create_doctype(None, {"name": "Bob Visit Log", "fields": [{"fieldname": "title"}]}),
 				request_seed_sample_data(None, {"doctype": "User", "rows": [{"email": "x@example.com"}]}),
 				forms.request_connect_form(
-					SimpleNamespace(page_id="page-x"), form_payload("Bob Visit Request")
+					SimpleNamespace(workspace=SimpleNamespace(page_id="page-x")),
+					form_payload("Bob Visit Request"),
 				),
 			]
 
@@ -130,7 +137,9 @@ class TestProposals(IntegrationTestCase):
 				None, {"name": "Builder Page", "fields": [{"fieldname": "title"}]}
 			)
 			with patch.object(forms, "connected_submission_doctype", return_value="Bob Visit Request"):
-				connected = forms.request_connect_form(SimpleNamespace(page_id="page-x"), {})
+				connected = forms.request_connect_form(
+					SimpleNamespace(workspace=SimpleNamespace(page_id="page-x")), {}
+				)
 			missing = forms.missing_create_permission("Builder Page")
 
 		self.assertIn("already EXISTS", reused)
@@ -141,7 +150,7 @@ class TestProposals(IntegrationTestCase):
 class TestChatPrivacy(IntegrationTestCase):
 	def chat(self, user, page):
 		with self.set_user(user):
-			session = AISession.create({"page": page})
+			session = AISession.create()
 			return session.name, session.append_message("user", "hi")
 
 	def test_a_website_manager_sees_only_their_own_chats(self):
@@ -159,7 +168,9 @@ class TestChatPrivacy(IntegrationTestCase):
 			listed = frappe.get_list(
 				"Builder AI Message", filters={"name": ["in", [mine, theirs]]}, pluck="name"
 			)
-			through_bob = run_python(SimpleNamespace(page_id=page), {"script": script})
+			through_bob = run_python(
+				SimpleNamespace(workspace=PageWorkspace(ScreenContext(page_home(page)))), {"script": script}
+			)
 
 		self.assertEqual(listed, [mine])
 		self.assertEqual(json.loads(through_bob), ["hi", None, None, 1])
@@ -177,7 +188,7 @@ class TestChatPrivacy(IntegrationTestCase):
 		with self.set_user(user), self.assertRaises(frappe.PermissionError):
 			frappe.get_doc(message).insert()
 
-	def test_deleting_a_page_removes_every_chat_on_it(self):
+	def test_deleting_a_page_keeps_the_chats_that_worked_on_it(self):
 		manager = user_with_role("Website Manager")
 		with self.set_user(manager):
 			page = frappe.get_doc({"doctype": "Builder Page", "page_title": "Shared chat page"}).insert().name
@@ -186,7 +197,8 @@ class TestChatPrivacy(IntegrationTestCase):
 		with self.set_user(manager):
 			frappe.delete_doc("Builder Page", page)
 
-		self.assertFalse(frappe.db.exists("Builder AI Session", session))
+		# a chat goes on from anywhere, so it outlives the pages it worked on
+		self.assertTrue(frappe.db.exists("Builder AI Session", session))
 
 
 CALLS = []
@@ -195,7 +207,7 @@ CALLS = []
 def describe(ctx, args: dict):
 	if not args["what"]:
 		return "DECLINED: nothing to delete."
-	return None if args.get("now") else PendingAction(f"Delete {args['what']}?", args)
+	return None if args.get("now") else PendingAction(f"Delete {args['what']}?", args, confirm="Delete")
 
 
 def delete(ctx, args: dict) -> str:
@@ -217,7 +229,10 @@ class TestToolsThatNeedApproval(UnitTestCase):
 		)
 		registry = ToolRegistry()
 		registry.register(tool)
-		self.turn = SimpleNamespace(registry=registry, workspace=None, skill_missing=lambda tool: None)
+		self.turn = SimpleNamespace(
+			tools=registry, workspace=AgentWorkspace(ScreenContext("test")), skill_missing=lambda tool: None
+		)
+		self.turn.tool_context = self.turn
 		patcher = patch.object(pending, "build_default_registry", return_value=registry)
 		patcher.start()
 		self.addCleanup(patcher.stop)
@@ -231,7 +246,8 @@ class TestToolsThatNeedApproval(UnitTestCase):
 
 	def test_bob_turn_asks_declines_or_runs_as_needs_approval_says(self):
 		self.assertEqual(
-			self.call({"what": "it"}), (None, ((self.turn, "app_delete", "Delete it?", {"what": "it"}),))
+			self.call({"what": "it"}),
+			(None, ((self.turn, "app_delete", "Delete it?", {"what": "it"}, "Delete"),)),
 		)
 		self.assertTrue(self.call({"what": ""})[0].startswith("DECLINED"))
 		self.assertEqual(CALLS, [])
